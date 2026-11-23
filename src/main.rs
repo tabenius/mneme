@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use ragbaz_mneme::{
     api::Api,
-    archive, collect, erase, evac,
+    archive, collect, erase, evac, evac_auto,
     mcp::History,
     retain,
     store::{Query, Store, default_db},
@@ -102,6 +102,42 @@ enum Command {
         #[arg(long, default_value_t = 128)]
         dimensions: u32,
     },
+    /// Auto-generate hypomnema evacuation bundle by scanning worktrees
+    EvacAuto {
+        #[command(subcommand)]
+        command: EvacAutoCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum EvacAutoCommand {
+    /// Verify and recover the pre-staged bundle into a new directory, offline.
+    Drill {
+        #[arg(long)]
+        target: PathBuf,
+    },
+    /// Build zip bundle from all git worktrees
+    Build {
+        #[arg(long)]
+        projects: Option<String>,
+        #[arg(long, env = "HYPNOMEMA_BUNDLE_DIR")]
+        out: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Push latest bundle to Dash
+    Push {
+        #[arg(long)]
+        bundle: Option<String>,
+        #[arg(long)]
+        manifest: Option<String>,
+        #[arg(long, env = "HYPNOMEMA_DASH_URL")]
+        dash_url: Option<String>,
+        #[arg(long, env = "REBEKAH_CONNECTOR_PUSH_CREDENTIAL")]
+        credential: Option<String>,
+    },
+    /// Show status
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -308,6 +344,99 @@ async fn main() -> Result<()> {
             "{}",
             store.query("history_index_status", &Query::default())?
         ),
+        Command::EvacAuto { command } => match command {
+            EvacAutoCommand::Drill { target } => {
+                println!("{}", evac_auto::bundle_zip::drill(&target)?);
+            }
+            EvacAutoCommand::Build {
+                projects,
+                out,
+                dry_run,
+            } => {
+                let config = evac_auto::config::Config::load()?;
+                let out = out.unwrap_or_else(|| config.bundle_dir());
+                let projects = projects
+                    .or_else(|| std::env::var("HYPNOMEMA_PROJECTS").ok())
+                    .or(config.projects);
+                let res = evac_auto::bundle_zip::build(projects, out, dry_run)?;
+                println!("{}", serde_json::to_string(&res)?);
+            }
+            EvacAutoCommand::Push {
+                bundle,
+                manifest,
+                dash_url,
+                credential,
+            } => {
+                let config = evac_auto::config::Config::load()?;
+                let out = shellexpand::tilde(&config.bundle_dir()).to_string();
+                let cred = credential
+                    .or(config.push_credential)
+                    .context("missing credential: configure push_credential in Hypomnema config")?;
+                let dash_url = dash_url
+                    .or(config.dash_url)
+                    .unwrap_or_else(|| "https://dash.ragbaz.cc".into());
+                let destination = evac_auto::config::Config::validate_destination(&dash_url)?;
+                let current: serde_json::Value =
+                    std::fs::read(std::path::Path::new(&out).join("current.json"))
+                        .ok()
+                        .and_then(|v| serde_json::from_slice(&v).ok())
+                        .unwrap_or_default();
+                anyhow::ensure!(
+                    bundle.is_some() == manifest.is_some(),
+                    "provide both --bundle and --manifest, or neither"
+                );
+                let bundle_path = bundle.unwrap_or_else(|| {
+                    current["bundle"]
+                        .as_str()
+                        .map(String::from)
+                        .unwrap_or_else(|| format!("{}/evac-latest.zip", out))
+                });
+                let manifest_path = manifest.unwrap_or_else(|| {
+                    current["manifest"]
+                        .as_str()
+                        .map(String::from)
+                        .unwrap_or_else(|| format!("{}/bundle.json", out))
+                });
+                let bundle_bytes = std::fs::read(&bundle_path)?;
+                anyhow::ensure!(bundle_bytes.len() <= 256 * 1024, "bundle exceeds 256 KiB");
+                let manifest: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+                evac_auto::bundle_zip::verify_zip(&bundle_bytes, &manifest)?;
+                let mut payload = manifest.clone();
+                payload["schema"] = serde_json::json!("hypomnema.bundle.v1");
+                use base64::Engine;
+                payload["data"] = serde_json::json!(
+                    base64::engine::general_purpose::STANDARD.encode(&bundle_bytes)
+                );
+                payload["content_type"] = serde_json::json!("application/zip");
+                let client = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(std::time::Duration::from_secs(30))
+                    .build()?;
+                let res = client
+                    .post(destination.join("/api/connector/hypomnema/push")?)
+                    .header("Authorization", format!("Bearer {}", cred))
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("Hypomnema push transport failed"))?;
+                if !res.status().is_success() {
+                    anyhow::bail!("push failed: {}", res.status());
+                }
+                println!(
+                    "{}",
+                    serde_json::json!({"ok":true,"http_status":res.status().as_u16()})
+                );
+            }
+            EvacAutoCommand::Status => {
+                let config = evac_auto::config::Config::load()?;
+                let out = shellexpand::tilde(&config.bundle_dir()).to_string();
+                println!(
+                    "{}",
+                    serde_json::json!({"config_path": evac_auto::config::Config::path(), "bundle_dir": out, "dash_url": std::env::var("HYPNOMEMA_DASH_URL").ok().or(config.dash_url).unwrap_or_else(|| "https://dash.ragbaz.cc".into()), "credential_configured": std::env::var("REBEKAH_CONNECTOR_PUSH_CREDENTIAL").ok().or(config.push_credential).is_some_and(|v| !v.trim().is_empty()), "projects": config.projects, "latest_exists": std::path::Path::new(&out).join("evac-latest.zip").exists()})
+                );
+            }
+        },
         Command::SemanticBuild { dimensions } => {
             anyhow::ensure!((2..=512).contains(&dimensions), "dimensions must be 2..512");
             let python = std::env::var_os("MNEME_PYTHON").unwrap_or_else(|| "python3".into());

@@ -10,6 +10,14 @@ name = "mneme"
 path = "src/main.rs"
 
 [dependencies]
+jsonschema = "0.18"
+regex = "1.10"
+walkdir = "2.5"
+chrono = { version = "0.4", features = ["serde"] }
+zip = "2.2"
+shellexpand = "3.1"
+schemars = { version = "0.8", features = ["derive"] }
+tracing = "0.1"
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }

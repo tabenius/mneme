@@ -1,26 +1,90 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:hypomnema:mvh:v1",
-  "title": "Hypomnema explicit handoff v1",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://ragbaz.cc/schemas/mvh.schema.json",
+  "title": "Minimum Viable Handoff (MVH)",
   "type": "object",
   "additionalProperties": false,
-  "required": ["project", "worktree", "goal", "state", "open_files", "decisions", "blockers", "next_action", "verify", "refs", "last_verified_at"],
-  "$defs": {
-    "text": {"type": "string", "minLength": 1, "maxLength": 16384, "pattern": "\\S"},
-    "list": {"type": "array", "maxItems": 128, "items": {"$ref": "#/$defs/text"}}
-  },
+  "required": [
+    "schema",
+    "project",
+    "worktree",
+    "goal",
+    "state",
+    "open_files",
+    "decisions",
+    "blockers",
+    "next_action",
+    "verify",
+    "refs",
+    "last_verified_at"
+  ],
   "properties": {
-    "project": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]*$"},
-    "worktree": {"$ref": "#/$defs/text"},
-    "goal": {"$ref": "#/$defs/text"},
-    "state": {"$ref": "#/$defs/text"},
-    "open_files": {"$ref": "#/$defs/list"},
-    "decisions": {"$ref": "#/$defs/list"},
-    "blockers": {"$ref": "#/$defs/list"},
-    "next_action": {"$ref": "#/$defs/text"},
-    "verify": {"$ref": "#/$defs/list"},
-    "refs": {"$ref": "#/$defs/list"},
-    "last_verified_at": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
-  },
-  "$comment": "Rust validation additionally bounds UTF-8 byte lengths (not just JSON Schema character counts), input bytes and aggregate bytes. Claims are not verified; 0 means no supplied verification time."
+    "schema": {
+      "type": "string",
+      "const": "hypomnema.mvh.v1"
+    },
+    "project": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "worktree": {
+      "type": "string",
+      "minLength": 1
+    },
+    "branch": { "type": ["string", "null"] },
+    "goal": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "state": {
+      "type": "string",
+      "enum": ["in_progress", "blocked", "review", "paused", "handoff_ready"]
+    },
+    "open_files": {
+      "type": "array",
+      "items": { "type": "string" },
+      "maxItems": 200
+    },
+    "decisions": {
+      "type": "array",
+      "items": { "type": "string" },
+      "maxItems": 50
+    },
+    "blockers": {
+      "type": "array",
+      "items": { "type": "string" },
+      "maxItems": 50
+    },
+    "next_action": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "verify": {
+      "type": "array",
+      "items": { "type": "string" },
+      "maxItems": 30
+    },
+    "refs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^(mneme:[a-f0-9]{8,64}|file:|http:|https:|handoff:).+$"
+      },
+      "maxItems": 100
+    },
+    "last_verified_at": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "dirty": { "type": "boolean" },
+    "head_sha": { "type": ["string", "null"], "pattern": "^[a-f0-9]{7,40}$" },
+    "hints_for_unknown_agent": {
+      "type": "array",
+      "items": { "type": "string" },
+      "maxItems": 40
+    },
+    "secrets_redacted": { "type": "boolean" }
+  }
 }
