@@ -152,7 +152,10 @@ can change the estimate. Turning profiling off stops writes and preserves
 existing statistics.
 
 The frozen-corpus evaluator compares word bigrams and character trigram
-candidate expansion with edit distance one as offline experiments.
+gating and exact Levenshtein distance one as offline experiments. The
+Levenshtein variant uses a deletion index and a bounded per-corpus cache for
+term expansions. It handles one insertion, deletion or substitution on
+tokens of 4–48 characters. Both fuzzy variants rank ties by document ID.
 Run `python3 scripts/check-retrieval.py --offline-fuzzy` for the synthetic
 original-query and one-substitution comparison. Existing
 live search modes are documented in [the retrieval evaluation](docs/RETRIEVAL-EVALUATION.md).
