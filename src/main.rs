@@ -8,7 +8,7 @@ use ragbaz_mneme::{
     store::{Query, Store, default_db},
 };
 use rmcp::ServiceExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(
@@ -125,16 +125,17 @@ enum EvacAutoCommand {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Push latest bundle to Dash
+    /// Push latest staged ZIP bundle to Dash; credential is always a private file.
     Push {
         #[arg(long)]
         bundle: Option<String>,
         #[arg(long)]
         manifest: Option<String>,
-        #[arg(long, env = "HYPNOMEMA_DASH_URL")]
+        #[arg(long)]
         dash_url: Option<String>,
-        #[arg(long, env = "REBEKAH_CONNECTOR_PUSH_CREDENTIAL")]
-        credential: Option<String>,
+        /// Path to a plain bearer token, never the token itself.
+        #[arg(long)]
+        credential_file: Option<PathBuf>,
     },
     /// Show status
     Status,
@@ -165,6 +166,11 @@ enum SnapshotCommand {
 
 #[derive(Subcommand)]
 enum EvacCommand {
+    /// Read-only verification of a reviewed gzip bundle; no network or credentials.
+    Verify {
+        #[arg(long)]
+        bundle: PathBuf,
+    },
     /// Explicitly upload a reviewed bundle; credentials are never discovered.
     Push {
         #[arg(long)]
@@ -194,6 +200,12 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let store = Store::new(args.db.unwrap_or_else(default_db));
     match args.command {
+        Command::Evac {
+            command: EvacCommand::Verify { bundle },
+        } => {
+            let summary = evac::verify(&bundle)?;
+            println!("{}", serde_json::to_string(&summary)?);
+        }
         Command::Evac {
             command:
                 EvacCommand::Push {
@@ -365,13 +377,15 @@ async fn main() -> Result<()> {
                 bundle,
                 manifest,
                 dash_url,
-                credential,
+                credential_file,
             } => {
                 let config = evac_auto::config::Config::load()?;
                 let out = shellexpand::tilde(&config.bundle_dir()).to_string();
-                let cred = credential
-                    .or(config.push_credential)
-                    .context("missing credential: configure push_credential in Hypomnema config")?;
+                let credential_file = credential_file
+                    .or_else(|| config.push_credential_file.clone())
+                    .context(
+                        "missing credential file: pass --credential-file or set push_credential_file in Hypomnema config",
+                    )?;
                 let dash_url = dash_url
                     .or(config.dash_url)
                     .unwrap_or_else(|| "https://dash.ragbaz.cc".into());
@@ -397,10 +411,9 @@ async fn main() -> Result<()> {
                         .map(String::from)
                         .unwrap_or_else(|| format!("{}/bundle.json", out))
                 });
-                let bundle_bytes = std::fs::read(&bundle_path)?;
-                anyhow::ensure!(bundle_bytes.len() <= 256 * 1024, "bundle exceeds 256 KiB");
-                let manifest: serde_json::Value =
-                    serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+                let bundle_bytes = evac::bounded_file(Path::new(&bundle_path), 256 * 1024)?;
+                let manifest_bytes = evac::bounded_file(Path::new(&manifest_path), 64 * 1024)?;
+                let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)?;
                 evac_auto::bundle_zip::verify_zip(&bundle_bytes, &manifest)?;
                 let mut payload = manifest.clone();
                 payload["schema"] = serde_json::json!("hypomnema.bundle.v1");
@@ -409,23 +422,34 @@ async fn main() -> Result<()> {
                     base64::engine::general_purpose::STANDARD.encode(&bundle_bytes)
                 );
                 payload["content_type"] = serde_json::json!("application/zip");
+                let body = serde_json::to_vec(&payload)?;
+                anyhow::ensure!(
+                    body.len() <= evac::MAX_REQUEST_BYTES,
+                    "push request exceeds the Dash body limit"
+                );
+                // Read the credential only after the bundle has been fully validated.
+                let token = evac::read_credential_file(&credential_file)?;
                 let client = reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
+                    .no_proxy()
+                    .connect_timeout(std::time::Duration::from_secs(5))
                     .timeout(std::time::Duration::from_secs(30))
                     .build()?;
                 let res = client
                     .post(destination.join("/api/connector/hypomnema/push")?)
-                    .header("Authorization", format!("Bearer {}", cred))
+                    .bearer_auth(token)
                     .json(&payload)
                     .send()
                     .await
                     .map_err(|_| anyhow::anyhow!("Hypomnema push transport failed"))?;
-                if !res.status().is_success() {
-                    anyhow::bail!("push failed: {}", res.status());
-                }
+                anyhow::ensure!(
+                    res.status().is_success(),
+                    "push rejected (HTTP {})",
+                    res.status().as_u16()
+                );
                 println!(
                     "{}",
-                    serde_json::json!({"ok":true,"http_status":res.status().as_u16()})
+                    serde_json::json!({"ok":true,"http_status":res.status().as_u16(),"sha256":evac::sha256(&bundle_bytes)})
                 );
             }
             EvacAutoCommand::Status => {
@@ -433,7 +457,7 @@ async fn main() -> Result<()> {
                 let out = shellexpand::tilde(&config.bundle_dir()).to_string();
                 println!(
                     "{}",
-                    serde_json::json!({"config_path": evac_auto::config::Config::path(), "bundle_dir": out, "dash_url": std::env::var("HYPNOMEMA_DASH_URL").ok().or(config.dash_url).unwrap_or_else(|| "https://dash.ragbaz.cc".into()), "credential_configured": std::env::var("REBEKAH_CONNECTOR_PUSH_CREDENTIAL").ok().or(config.push_credential).is_some_and(|v| !v.trim().is_empty()), "projects": config.projects, "latest_exists": std::path::Path::new(&out).join("evac-latest.zip").exists()})
+                    serde_json::json!({"config_path": evac_auto::config::Config::path(), "bundle_dir": out, "dash_url": config.dash_url.clone().unwrap_or_else(|| "https://dash.ragbaz.cc".into()), "credential_file_configured": config.push_credential_file.as_ref().is_some_and(|p| p.exists()), "projects": config.projects, "latest_exists": std::path::Path::new(&out).join("evac-latest.zip").exists()})
                 );
             }
         },

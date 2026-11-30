@@ -7,7 +7,8 @@ use std::path::PathBuf;
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub dash_url: Option<String>,
-    pub push_credential: Option<String>,
+    /// Path to a plain bearer token in an owner-only file, never the token itself.
+    pub push_credential_file: Option<PathBuf>,
     pub bundle_dir: Option<String>,
     pub projects: Option<String>,
     #[serde(default)]
@@ -79,8 +80,11 @@ mod tests {
     use super::*;
     #[test]
     fn parses_settings_and_rejects_unknown_fields() {
-        let c: Config = serde_json::from_str(r#"{"dash_url":"https://example.com","push_credential":"synthetic","bundle_dir":"/test","projects":"one,two"}"#).unwrap();
-        assert_eq!(c.push_credential.as_deref(), Some("synthetic"));
+        let c: Config = serde_json::from_str(r#"{"dash_url":"https://example.com","push_credential_file":"/private/token","bundle_dir":"/test","projects":"one,two"}"#).unwrap();
+        assert_eq!(
+            c.push_credential_file.as_deref(),
+            Some(std::path::Path::new("/private/token"))
+        );
         assert!(serde_json::from_str::<Config>(r#"{"typo":true}"#).is_err());
     }
     #[test]
