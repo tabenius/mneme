@@ -211,7 +211,7 @@ impl History {
     }
 
     #[tool(
-        description = "Update Mneme's local Nostoi and profiling settings. Requires server startup with --admin.",
+        description = "Update Mneme's local Nostoi and profiling settings. Requires server startup with --admin. Nostoi receipts can be enabled here but never disabled (local `mneme settings --nostoi off` only).",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
