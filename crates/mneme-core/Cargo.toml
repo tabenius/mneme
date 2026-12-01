@@ -1,0 +1,23 @@
+[package]
+name = "mneme-core"
+version = "0.2.1"
+edition = "2024"
+description = "Portable mneme rules: query model, retention, handoff/MVH validation, secret scrubbing"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+anyhow = "1"
+regex = "1.10"
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+# No remote or file schema resolution: validation stays offline and portable.
+jsonschema = { version = "0.18", default-features = false }
+
+# Browser and edge wasm have no OS entropy; jsonschema's hashing and ids use
+# JS crypto there. getrandom 0.3 also needs the cfg in .cargo/config.toml.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.3", features = ["wasm_js"] }
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
+uuid = { version = "1", features = ["js"] }

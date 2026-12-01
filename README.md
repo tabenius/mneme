@@ -28,6 +28,19 @@ See [semantic milestones](docs/SEMANTIC.md), [knowledge format](knowledge/README
 and [retrieval evaluation](docs/RETRIEVAL-EVALUATION.md). Learned classifiers were
 evaluated but are not enabled as default retrieval filters.
 
+## Portable core and native host
+
+`crates/mneme-core` holds the rules that need no SQLite, process, socket or
+clock: the query model and its bounds, retention selection and the
+`--older-than`/`--max-size` parsers, Hypomnema handoff and MVH validation,
+and secret scrubbing. It builds for `wasm32-wasip2` (wasmtime) and
+`wasm32-unknown-unknown` (edge, browser), so the same validation and
+scrubbing can run where bundles are received. The `ragbaz-mneme` package and
+its `mneme` binary are the native host: the SQLite index, the OpenCode
+collector, the MCP server, the semantic helper and bundle I/O. Native module
+paths (`store::Query`, `retain::parse_age`, `evac::validate`, ...) re-export
+the core.
+
 ## Build and collect
 
 ```sh
@@ -181,8 +194,10 @@ If the service endpoint changes, update local environment configuration.
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test --locked
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
+cargo check -p mneme-core --target wasm32-wasip2
+cargo check -p mneme-core --target wasm32-unknown-unknown
 python3 scripts/smoke-mcp.py --binary target/debug/mneme --db /private/index.sqlite
 python3 -m unittest discover -s tests -p 'test_*.py'
 cargo build --locked

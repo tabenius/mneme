@@ -5,11 +5,15 @@ edition = "2024"
 description = "Local, evidence-oriented session history index and read-only MCP server"
 license = "GPL-3.0-or-later"
 
+[workspace]
+members = [".", "crates/mneme-core"]
+
 [[bin]]
 name = "mneme"
 path = "src/main.rs"
 
 [dependencies]
+mneme-core = { path = "crates/mneme-core" }
 jsonschema = "0.18"
 regex = "1.10"
 walkdir = "2.5"

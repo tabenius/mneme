@@ -16,39 +16,14 @@
 //! is collected again. `mneme prune --clear-retention` removes the watermark.
 
 use crate::{collect, erase, now_ms, store::Store};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, HashSet},
-    path::{Path, PathBuf},
+use std::path::{Path, PathBuf};
+
+pub use mneme_core::retention::{
+    Policy, Row, Selection, filter_inventory, parse_age, parse_size, require_bound,
 };
-
-#[derive(Debug, Clone, Default)]
-pub struct Policy {
-    /// Remove sessions last updated before `now - older_than_ms`.
-    pub older_than_ms: Option<i64>,
-    /// Keep pruning oldest sessions until the projected index size fits.
-    pub max_bytes: Option<u64>,
-    /// Restrict the policy to one source instance.
-    pub source: Option<String>,
-}
-
-struct Row {
-    key: String,
-    source: String,
-    id: String,
-    updated: i64,
-    deleted: bool,
-    bytes: u64,
-}
-
-struct Selection {
-    rows: Vec<Row>,
-    hidden_sessions: usize,
-    estimated_bytes: u64,
-    watermarks: BTreeMap<String, i64>,
-}
 
 /// Report (and with `apply`, physically remove) sessions outside the policy.
 /// Applying requires the collector lock, so a running collector is never raced.
@@ -88,7 +63,7 @@ pub fn prune_locked(
     let pending = erase::pending(&c)?;
     let index_bytes = file_bytes(&store.path);
     let rows = load_rows(&c, policy.source.as_deref())?;
-    let selection = select(rows, policy, index_bytes);
+    let selection = mneme_core::retention::select(rows, policy, index_bytes, now_ms());
     let selected_bytes = selection.estimated_bytes;
     let projected = index_bytes.saturating_sub(selected_bytes);
     let target_met = policy.max_bytes.is_none_or(|max| projected <= max);
@@ -215,17 +190,6 @@ pub fn clear_retention(store: &Store, source: Option<&str>, apply: bool) -> Resu
     Ok(json!({"dry_run": false, "cleared": cleared}))
 }
 
-/// Drop inventory entries that retention already removed upstream-side.
-pub fn filter_inventory(sessions: &mut Vec<Value>, before: i64) {
-    sessions.retain(|session| {
-        session
-            .pointer("/time/updated")
-            .and_then(Value::as_i64)
-            .unwrap_or(0)
-            > before
-    });
-}
-
 fn count_watermarks(c: &Connection, source: Option<&str>) -> Result<i64> {
     Ok(match source {
         Some(source) => c.query_row(
@@ -265,112 +229,6 @@ fn load_rows(c: &Connection, source: Option<&str>) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
-fn select(rows: Vec<Row>, policy: &Policy, index_bytes: u64) -> Selection {
-    let cutoff = policy.older_than_ms.map(|age| now_ms().saturating_sub(age));
-    let mut selected = HashSet::new();
-    let mut hidden_sessions = 0;
-    // Sessions already hidden because upstream removed them are always eligible.
-    for row in &rows {
-        if row.deleted {
-            selected.insert(row.key.clone());
-            hidden_sessions += 1;
-        }
-    }
-    let hidden_bytes: u64 = rows
-        .iter()
-        .filter(|row| row.deleted)
-        .map(|row| row.bytes)
-        .sum();
-    let mut visible: Vec<&Row> = rows.iter().filter(|row| !row.deleted).collect();
-    visible.sort_by(|a, b| (a.updated, a.key.as_str()).cmp(&(b.updated, b.key.as_str())));
-    let mut projected = index_bytes.saturating_sub(hidden_bytes);
-    let mut watermarks = BTreeMap::new();
-    let mut start = 0;
-    while start < visible.len() {
-        let updated = visible[start].updated;
-        let mut end = start;
-        let mut group_bytes = 0u64;
-        while end < visible.len() && visible[end].updated == updated {
-            group_bytes = group_bytes.saturating_add(visible[end].bytes);
-            end += 1;
-        }
-        // Group by updated timestamp: a size-based cut must not split a group,
-        // otherwise the watermark would skip a session that was not pruned.
-        let by_age = cutoff.is_some_and(|cutoff| updated < cutoff);
-        let by_size = policy.max_bytes.is_some_and(|max| projected > max);
-        if !(by_age || by_size) {
-            break;
-        }
-        for row in &visible[start..end] {
-            selected.insert(row.key.clone());
-            let watermark = watermarks.entry(row.source.clone()).or_insert(updated);
-            *watermark = (*watermark).max(updated);
-        }
-        projected = projected.saturating_sub(group_bytes);
-        start = end;
-    }
-    let selected_rows: Vec<Row> = rows
-        .into_iter()
-        .filter(|row| selected.contains(&row.key))
-        .collect();
-    let estimated_bytes = selected_rows.iter().map(|row| row.bytes).sum();
-    Selection {
-        rows: selected_rows,
-        hidden_sessions,
-        estimated_bytes,
-        watermarks,
-    }
-}
-
-/// Accept journalctl-style spans such as `30d`, `1w`, `12h`, `90m` or `45s`.
-pub fn parse_age(text: &str) -> std::result::Result<i64, String> {
-    let value = text.trim();
-    let split = value
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(value.len());
-    let (digits, unit) = value.split_at(split);
-    let count: i64 = digits
-        .parse()
-        .map_err(|_| format!("invalid duration {text:?}; use e.g. 30d, 1w or 12h"))?;
-    let factor = match unit.trim().to_ascii_lowercase().as_str() {
-        "" | "s" => 1_000,
-        "m" | "min" => 60 * 1_000,
-        "h" => 60 * 60 * 1_000,
-        "d" => 24 * 60 * 60 * 1_000,
-        "w" => 7 * 24 * 60 * 60 * 1_000,
-        "mo" | "month" => 30 * 24 * 60 * 60 * 1_000,
-        "y" => 365 * 24 * 60 * 60 * 1_000,
-        _ => return Err(format!("unknown duration unit in {text:?}")),
-    };
-    count
-        .checked_mul(factor)
-        .filter(|value| *value > 0)
-        .ok_or_else(|| format!("duration {text:?} is out of range"))
-}
-
-/// Accept `1G`, `1GiB`, `500M`, `2T` or a plain byte count (binary units).
-pub fn parse_size(text: &str) -> std::result::Result<u64, String> {
-    let value = text.trim().to_ascii_lowercase();
-    let split = value
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(value.len());
-    let (digits, unit) = value.split_at(split);
-    let count: u64 = digits
-        .parse()
-        .map_err(|_| format!("invalid size {text:?}; use e.g. 1G, 500M or 1048576"))?;
-    let factor = match unit.trim() {
-        "" | "b" => 1,
-        "k" | "kb" | "kib" => 1024,
-        "m" | "mb" | "mib" => 1024 * 1024,
-        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
-        "t" | "tb" | "tib" => 1024 * 1024 * 1024 * 1024,
-        _ => return Err(format!("unknown size unit in {text:?}")),
-    };
-    count
-        .checked_mul(factor)
-        .ok_or_else(|| format!("size {text:?} is out of range"))
-}
-
 fn file_bytes(path: &Path) -> u64 {
     let wal = PathBuf::from(format!("{}-wal", path.display()));
     [path.to_path_buf(), wal]
@@ -378,32 +236,4 @@ fn file_bytes(path: &Path) -> u64 {
         .filter_map(|p| std::fs::metadata(p).ok())
         .map(|meta| meta.len())
         .sum()
-}
-
-/// Reject a policy that cannot do anything (used by the CLI).
-pub fn require_bound(policy: &Policy) -> Result<()> {
-    if policy.older_than_ms.is_none() && policy.max_bytes.is_none() {
-        bail!("retention requires --older-than or --max-size");
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{parse_age, parse_size};
-
-    #[test]
-    fn parses_journalctl_style_durations_and_sizes() {
-        assert_eq!(parse_age("30d"), Ok(30 * 86_400_000));
-        assert_eq!(parse_age("1w"), Ok(7 * 86_400_000));
-        assert_eq!(parse_age("90m"), Ok(90 * 60_000));
-        assert_eq!(parse_age("45"), Ok(45_000));
-        assert!(parse_age("0d").is_err());
-        assert!(parse_age("3fortnights").is_err());
-        assert_eq!(parse_size("1G"), Ok(1024 * 1024 * 1024));
-        assert_eq!(parse_size("1GiB"), Ok(1024 * 1024 * 1024));
-        assert_eq!(parse_size("500M"), Ok(500 * 1024 * 1024));
-        assert_eq!(parse_size("1024"), Ok(1024));
-        assert!(parse_size("many").is_err());
-    }
 }
