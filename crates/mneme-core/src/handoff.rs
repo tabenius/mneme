@@ -32,6 +32,7 @@ pub struct Handoff {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Item {
     pub project_key: String,
     pub worktree: String,
@@ -42,6 +43,7 @@ pub struct Item {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Bundle {
     pub schema: String,
     pub bundle_id: String,

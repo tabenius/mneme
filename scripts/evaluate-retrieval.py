@@ -18,6 +18,7 @@ import math
 import subprocess
 import sys
 import time
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -135,6 +136,107 @@ def models():
     }
 
 
+def trigrams(word):
+    padded = f"^{word}$"
+    return {padded[i : i + 3] for i in range(len(padded) - 2)}
+
+
+FUZZY_MODES = ("word_bigrams", "trigram_edit1", "levenshtein_edit1")
+
+
+def deletion_keys(word):
+    return {word[:i] + word[i + 1 :] for i in range(len(word))}
+
+
+def one_edit_apart(left, right):
+    """True at Levenshtein distance one: insertion, deletion or substitution."""
+    if len(left) > len(right):
+        left, right = right, left
+    difference = len(right) - len(left)
+    if difference > 1:
+        return False
+    for i, (a, b) in enumerate(zip(left, right)):
+        if a != b:
+            if difference:
+                return left[i:] == right[i + 1 :]
+            return left[i + 1 :] == right[i + 1 :]
+    return difference == 1
+
+
+def fuzzy_rankers(docs):
+    """Offline scorers with corpus-local, bounded term expansion caching."""
+    term_docs = collections.defaultdict(set)
+    bigram_docs = collections.defaultdict(set)
+    for doc in docs:
+        terms = engine.tokens(doc["text"])
+        for term in set(terms):
+            term_docs[term].add(doc["doc_id"])
+        for bigram in set(zip(terms, terms[1:])):
+            bigram_docs[bigram].add(doc["doc_id"])
+    vocabulary = {term for term in term_docs if 4 <= len(term) <= 48}
+    grams_by_term = {term: trigrams(term) for term in vocabulary}
+    deletion_index = collections.defaultdict(set)
+    for term in vocabulary:
+        for key in deletion_keys(term):
+            deletion_index[key].add(term)
+
+    @lru_cache(maxsize=2048)
+    def expand(term):
+        if not 4 <= len(term) <= 48:
+            return frozenset(), frozenset()
+        keys = deletion_keys(term)
+        # A deletion signature recovers substitutions and insertions. Verify
+        # candidates because shared signatures also admit some two-edit pairs.
+        candidates = (keys & vocabulary) | deletion_index.get(term, set())
+        for key in keys:
+            candidates.update(deletion_index.get(key, ()))
+        exact = frozenset(
+            candidate for candidate in candidates if one_edit_apart(term, candidate)
+        )
+        grams = trigrams(term)
+        gated = frozenset(
+            candidate for candidate in exact
+            if len(grams & grams_by_term[candidate]) / len(grams | grams_by_term[candidate]) >= 0.25
+        )
+        return gated, exact
+
+    def rank(query):
+        terms = engine.tokens(query)
+        bigrams = set(zip(terms, terms[1:]))
+        exact_weights = collections.defaultdict(list)
+        boosts = {mode: collections.defaultdict(list) for mode in FUZZY_MODES}
+        for term in sorted(set(terms)):
+            exact_docs = term_docs.get(term, frozenset())
+            weight = math.log1p(len(docs) / (1 + len(exact_docs)))
+            for doc_id in exact_docs:
+                exact_weights[doc_id].append(weight)
+            for mode, neighbors in zip(FUZZY_MODES[1:], expand(term)):
+                nearby_docs = set()
+                for neighbor in neighbors:
+                    nearby_docs.update(term_docs[neighbor])
+                for doc_id in nearby_docs - exact_docs:
+                    boosts[mode][doc_id].append(0.5 * weight)
+
+        for bigram in bigrams:
+            for doc_id in bigram_docs.get(bigram, ()):
+                boosts["word_bigrams"][doc_id].append(1)
+
+        exact_scores = {doc_id: sum(weights) for doc_id, weights in exact_weights.items()}
+        rankings = {}
+        for mode, boost in boosts.items():
+            scores = [
+                (doc_id, exact_scores.get(doc_id, 0) + sum(boost.get(doc_id, ())))
+                for doc_id in exact_scores.keys() | boost.keys()
+            ]
+            # Use Python's stable sort and an explicit document-ID tie break.
+            rankings[mode] = [
+                doc_id for doc_id, _ in sorted(scores, key=lambda row: (-row[1], row[0]))
+            ]
+        return rankings
+
+    return rank
+
+
 def evaluate(args):
     folder = Path(args.fixture).resolve()
     manifest = json.loads((folder / "frozen.json").read_text())
@@ -173,6 +275,8 @@ def evaluate(args):
         ]
     }
     rankings = {}
+    fuzzy = fuzzy_rankers(docs)
+    fuzzy_records = {mode: [] for mode in FUZZY_MODES}
     feature_rows = []
     for q in queries:
         for mode in records:
@@ -217,6 +321,8 @@ def evaluate(args):
             )
             records[mode].append(record)
             rankings[(q["id"], mode)] = order
+        for mode, order in fuzzy(q["query"]).items():
+            fuzzy_records[mode].append(metrics(order, q["relevant"], universe))
         # Same production features; zero for absent lexical/vector candidates.
         p = engine.plan({"query": q["query"]}, k)
         vectors, _ = engine.vector_candidates(str(folder / "index.sqlite"), {}, p)
@@ -375,6 +481,9 @@ def evaluate(args):
             name: interval_delta(rows, records["ranked_fts"], "ndcg_at_5")
             for name, rows in records.items()
             if name != "ranked_fts"
+        },
+        "offline_fuzzy_experiments": {
+            name: aggregate(rows) for name, rows in fuzzy_records.items()
         },
         "supervised": experiments,
         "features": engine.FEATURES,

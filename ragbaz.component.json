@@ -4,9 +4,38 @@
   "identity": {
     "id": "ragbaz.mneme",
     "name": "Mneme",
+    "version": "0.2.1",
     "repository": "tabenius/mneme",
     "owner": "ragbaz",
     "lifecycle": "prototype"
+  },
+  "capabilities": {
+    "provides": [
+      {
+        "id": "ops.session-history",
+        "label": "Indexed, evidence-oriented session history",
+        "version": "0.2.1",
+        "supportTier": "prototype",
+        "description": "Local index and read-only MCP tools that reduce repeated transcript scans and context reconstruction."
+      },
+      {
+        "id": "ops.hypomnema-bundle",
+        "label": "Explicit recovery-bundle producer and verifier",
+        "version": "0.2.1",
+        "supportTier": "prototype",
+        "description": "Builds bounded gzip or ZIP handoff bundles from explicitly selected inputs, verifies them offline and pushes only with an owner-selected credential file."
+      }
+    ]
+  },
+  "dependencies": [],
+  "provides": {
+    "cli": [
+      {
+        "name": "mneme",
+        "command": "mneme",
+        "capabilities": ["ops.session-history", "ops.hypomnema-bundle"]
+      }
+    ]
   },
   "docs": {
     "readme": "README.md"

@@ -41,6 +41,11 @@ pub fn build(inputs: &[PathBuf], output: &Path, name: &str, observed_at: u64) ->
         let handoff: Handoff =
             serde_json::from_slice(&bytes).context("invalid handoff JSON/schema")?;
         validate(&handoff).context("invalid handoff fields")?;
+        ensure!(
+            !crate::evac_draft::is_draft(&handoff.blockers),
+            "{} is an unreviewed draft: review it and delete its UNREVIEWED DRAFT blocker first",
+            path.display()
+        );
         let key = handoff.project.clone();
         ensure!(!mvhs.contains_key(&key), "duplicate project key");
         mvhs.insert(key, serde_json::to_value(handoff)?);
@@ -102,7 +107,7 @@ pub fn build(inputs: &[PathBuf], output: &Path, name: &str, observed_at: u64) ->
     Ok(summary)
 }
 
-fn bounded_file(path: &Path, max: usize) -> Result<Vec<u8>> {
+pub fn bounded_file(path: &Path, max: usize) -> Result<Vec<u8>> {
     ensure!(
         std::fs::symlink_metadata(path)?.file_type().is_file(),
         "expected regular file, not symlink"
@@ -139,9 +144,23 @@ fn push_url(endpoint: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
-/// Explicit upload, never invoked by build/collect/MCP. No retries or redirects.
-pub async fn push(bundle_path: &Path, credential_file: &Path, endpoint: &str) -> Result<Summary> {
-    let url = push_url(endpoint)?;
+/// A plain bearer token in an explicitly selected, owner-only regular file.
+/// No environment fallback, no JSON wrapper and no logging of the contents.
+pub fn read_credential_file(path: &Path) -> Result<String> {
+    let secret = bounded_file(path, 4096)?;
+    let token = std::str::from_utf8(&secret)
+        .context("credential must be UTF-8")?
+        .trim();
+    ensure!(
+        !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
+        "invalid bearer credential"
+    );
+    Ok(token.to_owned())
+}
+
+/// Bounded, read-only validation shared by `verify` and `push`.
+/// No credentials, network, source files or recovery commands are involved.
+fn inspect_bundle(bundle_path: &Path) -> Result<(Summary, Bundle, Vec<u8>)> {
     let compressed = bounded_file(bundle_path, MAX_GZIP_BYTES)?;
     let mut json = Vec::new();
     flate2::read::GzDecoder::new(compressed.as_slice())
@@ -192,7 +211,35 @@ pub async fn push(bundle_path: &Path, credential_file: &Path, endpoint: &str) ->
                 && item.mvh_hash == sha256(&bytes),
             "item integrity mismatch"
         );
+        // A bundle must never carry a draft nobody reviewed.
+        ensure!(
+            !crate::evac_draft::is_draft(&handoff.blockers),
+            "bundle contains an unreviewed draft handoff"
+        );
     }
+    ensure!(seen.len() == bundle.mvhs.len(), "unreferenced MVH");
+    let summary = Summary {
+        schema: "hypomnema.bundle.v1",
+        bundle_id: bundle.bundle_id.clone(),
+        item_count: bundle.items.len(),
+        size_bytes: compressed.len(),
+        sha256: sha256(&compressed),
+    };
+    Ok((summary, bundle, compressed))
+}
+
+/// Read-only producer-side verification. RebSync uses this report before
+/// staging or forwarding a reviewed bundle; it establishes byte integrity
+/// only, never authenticity or truth of the handoff claims.
+pub fn verify(bundle_path: &Path) -> Result<Summary> {
+    let (summary, _, _) = inspect_bundle(bundle_path)?;
+    Ok(summary)
+}
+
+/// Explicit upload, never invoked by build/collect/MCP. No retries or redirects.
+pub async fn push(bundle_path: &Path, credential_file: &Path, endpoint: &str) -> Result<Summary> {
+    let url = push_url(endpoint)?;
+    let (summary, bundle, compressed) = inspect_bundle(bundle_path)?;
     let body = serde_json::to_vec(&serde_json::json!({
         "schema": bundle.schema, "bundle_id": bundle.bundle_id, "name": bundle.name,
         "observed_at": bundle.observed_at, "items": bundle.items,
@@ -203,14 +250,7 @@ pub async fn push(bundle_path: &Path, credential_file: &Path, endpoint: &str) ->
         "push request exceeds {MAX_REQUEST_BYTES} bytes"
     );
     // Plain bearer token in an explicitly selected file; never log its contents.
-    let secret = bounded_file(credential_file, 4096)?;
-    let token = std::str::from_utf8(&secret)
-        .context("credential must be UTF-8")?
-        .trim();
-    ensure!(
-        !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
-        "invalid bearer credential"
-    );
+    let token = read_credential_file(credential_file)?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -231,11 +271,5 @@ pub async fn push(bundle_path: &Path, credential_file: &Path, endpoint: &str) ->
         "push rejected (HTTP {})",
         response.status().as_u16()
     );
-    Ok(Summary {
-        schema: "hypomnema.bundle.v1",
-        bundle_id: bundle.bundle_id,
-        item_count: bundle.items.len(),
-        size_bytes: compressed.len(),
-        sha256: sha256(&compressed),
-    })
+    Ok(summary)
 }

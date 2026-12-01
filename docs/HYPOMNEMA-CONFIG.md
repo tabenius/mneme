@@ -9,7 +9,7 @@ Never put this file in a repository, handoff or bundle.
 ```json
 {
   "dash_url": "https://dash.ragbaz.cc",
-  "push_credential": "REPLACE_WITH_CONNECTOR_CREDENTIAL",
+  "push_credential_file": "/private/path/connector-push-token",
   "bundle_dir": "~/.local/state/hypomnema",
   "projects": "mneme",
   "roots": ["/path/to/mneme"],
@@ -17,11 +17,14 @@ Never put this file in a repository, handoff or bundle.
 }
 ```
 
-All settings are optional. Precedence: CLI flags, environment, config, defaults.
-Environment overrides: `HYPNOMEMA_DASH_URL`,
-`REBEKAH_CONNECTOR_PUSH_CREDENTIAL`, `HYPNOMEMA_BUNDLE_DIR`,
-`HYPNOMEMA_PROJECTS` (build filter). Projects is a comma-separated filter on
-discovered worktrees, not a repository discovery list.
+All settings are optional. Precedence: CLI flags, config, defaults. The token is
+never an environment variable or an inline config value: it must be a plain
+bearer token in an owner-only regular file (0600, at most 4096 bytes), supplied
+as `--credential-file` or `push_credential_file`. Environment overrides exist
+only for `HYPNOMEMA_CONFIG`, `HYPNOMEMA_BUNDLE_DIR` and `HYPNOMEMA_PROJECTS`
+(build filter). Projects is a comma-separated filter on discovered worktrees,
+not a repository discovery list. The destination is pinned to
+`https://dash.ragbaz.cc`; no proxy or redirect is followed.
 
 `roots` explicitly selects repositories whose worktrees may be observed; when
 omitted, only the current repository is used. There are no built-in host paths.
@@ -41,7 +44,7 @@ mneme evac-auto build
 mneme evac-auto status
 mneme evac-auto drill --target /path/to/a-new-recovery-directory
 # Separate, explicit operation; uploads to HTTPS Dash only:
-mneme evac-auto push
+mneme evac-auto push --credential-file /private/path/connector-push-token
 ```
 
 `drill` reads only the pre-staged ZIP and its embedded manifest, verifies it,
