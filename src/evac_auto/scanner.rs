@@ -19,7 +19,7 @@ pub struct Worktree {
     pub dirty: bool,
 }
 
-fn git(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
+pub(crate) fn git(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let mut child = Command::new("git")
         .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
         .args(args)
@@ -100,7 +100,7 @@ pub fn list_worktrees() -> Result<Vec<Worktree>> {
     Ok(result)
 }
 
-fn changed_files(path: &Path) -> Result<Vec<String>> {
+pub(crate) fn changed_files(path: &Path) -> Result<Vec<String>> {
     let mut names = BTreeSet::new();
     for args in [
         vec!["diff", "--no-ext-diff", "--name-only", "-z"],
@@ -150,6 +150,10 @@ pub fn scan_project(wt: &Worktree) -> Result<Mvh> {
             "reviewed handoff project mismatch"
         );
         value.validate()?;
+        ensure!(
+            !crate::evac_draft::is_draft(&value.blockers),
+            "configured handoff is an unreviewed draft; review it and delete its UNREVIEWED DRAFT blocker"
+        );
         value
     } else {
         Mvh {

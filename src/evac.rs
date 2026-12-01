@@ -41,6 +41,11 @@ pub fn build(inputs: &[PathBuf], output: &Path, name: &str, observed_at: u64) ->
         let handoff: Handoff =
             serde_json::from_slice(&bytes).context("invalid handoff JSON/schema")?;
         validate(&handoff).context("invalid handoff fields")?;
+        ensure!(
+            !crate::evac_draft::is_draft(&handoff.blockers),
+            "{} is an unreviewed draft: review it and delete its UNREVIEWED DRAFT blocker first",
+            path.display()
+        );
         let key = handoff.project.clone();
         ensure!(!mvhs.contains_key(&key), "duplicate project key");
         mvhs.insert(key, serde_json::to_value(handoff)?);

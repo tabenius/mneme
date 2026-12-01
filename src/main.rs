@@ -175,6 +175,20 @@ enum EvacCommand {
         #[arg(long, default_value = evac::PUSH_ENDPOINT)]
         endpoint: String,
     },
+    /// Draft a handoff for one worktree from Git metadata and indexed session
+    /// titles, for a person to review. Writes a new file; never bundles or pushes.
+    Draft {
+        #[arg(long)]
+        worktree: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Most recent sessions for this worktree to cite (1..10).
+        #[arg(long, default_value_t = 5)]
+        sessions: u32,
+        /// Draft from Git metadata only, without reading the history index.
+        #[arg(long)]
+        no_history: bool,
+    },
     /// Validate and bundle handoffs; no session scanning, network, or overwrite.
     Build {
         #[arg(long, required = true, num_args = 1..)]
@@ -204,6 +218,33 @@ async fn main() -> Result<()> {
         } => {
             let summary = evac::push(&bundle, &credential_file, &endpoint).await?;
             println!("{}", serde_json::to_string(&summary)?);
+        }
+        Command::Evac {
+            command:
+                EvacCommand::Draft {
+                    worktree,
+                    out,
+                    sessions,
+                    no_history,
+                },
+        } => {
+            let handoff = ragbaz_mneme::evac_draft::draft(
+                &worktree,
+                (!no_history).then_some(&store),
+                sessions,
+            )?;
+            ragbaz_mneme::evac_draft::write_new(&out, &handoff)?;
+            // Metadata only: the draft's text stays in the file.
+            eprintln!(
+                "draft {}: {} session reference(s), {} changed path(s). Review it, delete the UNREVIEWED DRAFT blocker, then `mneme evac build`.",
+                out.display(),
+                handoff
+                    .refs
+                    .iter()
+                    .filter(|r| r.starts_with("mneme:"))
+                    .count(),
+                handoff.open_files.len()
+            );
         }
         Command::Evac {
             command:

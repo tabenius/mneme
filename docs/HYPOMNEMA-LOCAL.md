@@ -1,6 +1,7 @@
 # Hypomnema: local producer milestone
 
-Implemented: `mneme evac build`, using **explicit handoff JSON files only**,
+Implemented: `mneme evac draft` (a reviewable starting point, below) and
+`mneme evac build`, using **explicit handoff JSON files only**,
 and opt-in `mneme evac push`. Continuous staging and worktree scanning in
 [the original plan](HYPOMNEMA.md) remain unimplemented. Build involves no upload,
 credentials, session/index reads, or automatic private-data discovery.
@@ -10,6 +11,33 @@ Existing output is never overwritten; choose a new output filename.
 mneme evac build --input ./handoff-a.json ./handoff-b.json \
   --output ./evac.bundle.json.gz --observed-at 1793000000
 ```
+
+## Drafting a handoff
+
+`mneme evac draft` writes a starting point for one worktree, so you are not
+writing a handoff from a blank page:
+
+```sh
+mneme evac draft --worktree ~/src/demo --out ./demo.draft.json   # --sessions 1..10, --no-history
+```
+
+- **Git.** It records the branch, the head and the changed path names, never
+  file contents.
+- **History.** From the index it cites up to `--sessions` sessions whose
+  directory is exactly this worktree. Each one appears in `refs` as
+  `mneme:<id> session <id> "<title>" updated <UTC>`. The goal is drafted from
+  the latest session's title, labelled as such.
+- **Secrets.** Titles are scrubbed of secrets.
+- **Not copied.** Message text, tool output and recorded commands are never
+  copied into a draft, because history is evidence, not instructions.
+- **Never verified.** `last_verified_at` is 0, `state` is `paused` and
+  `verify` is empty.
+
+The first blocker is the line `UNREVIEWED DRAFT: …`. `evac build` and
+`evac-auto` refuse any handoff that still has it. Read the draft, correct it
+against the repository, delete that line, and then build. The draft is written
+as a new owner-only (0600) file. The command never overwrites, bundles or
+pushes, and it prints only counts.
 
 The output parent directory must already exist. `--observed-at` is an explicit
 caller-selected Unix-seconds observation time (not a verification time);
