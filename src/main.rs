@@ -50,8 +50,19 @@ enum Command {
         #[arg(long, env = "MNEME_MAX_SIZE", value_parser = retain::parse_size)]
         max_size: Option<u64>,
     },
-    /// Run a read-only stdio MCP server. Never starts an ingestion worker.
-    Mcp,
+    /// Run the stdio MCP server. Pass --admin to enable local administration.
+    Mcp {
+        #[arg(long)]
+        admin: bool,
+    },
+    /// Change local settings. The only way to turn Nostoi receipts off:
+    /// MCP clients may enable them but never disable them.
+    Settings {
+        #[arg(long, value_parser = ["on", "off"])]
+        nostoi: Option<String>,
+        #[arg(long, value_parser = ["on", "off"])]
+        profiling: Option<String>,
+    },
     /// Run one of the MCP queries locally; args is JSON, not SQL.
     Query {
         tool: String,
@@ -365,11 +376,13 @@ async fn main() -> Result<()> {
                 );
             }
         }
-        Command::Mcp => {
+        Command::Mcp { admin } => {
             // Discovery must work even while the collector is unavailable or
             // creating its first index. Each call opens the index afresh and
             // reports errors without terminating the MCP transport.
-            let service = History { store }.serve(rmcp::transport::stdio()).await?;
+            let service = History { store, admin }
+                .serve(rmcp::transport::stdio())
+                .await?;
             service.waiting().await?;
         }
         Command::Query { tool, args } => {
@@ -392,6 +405,21 @@ async fn main() -> Result<()> {
             );
             let q: Query = serde_json::from_str(&args).context("Invalid query JSON")?;
             println!("{}", store.query(&tool, &q)?);
+        }
+        Command::Settings { nostoi, profiling } => {
+            let on = |v: Option<String>| v.map(|v| v == "on");
+            let patch = ragbaz_mneme::instance::SettingsPatch {
+                nostoi: on(nostoi),
+                profiling: on(profiling),
+            };
+            println!(
+                "{}",
+                ragbaz_mneme::instance::update_as(
+                    &store,
+                    patch,
+                    ragbaz_mneme::instance::Caller::LocalCli
+                )?
+            );
         }
         Command::Status => println!(
             "{}",
