@@ -4,7 +4,21 @@ use std::process::Command;
 fn private_config_status_is_redacted_and_bad_destination_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.json");
-    std::fs::write(&config, r#"{"push_credential":"synthetic-private-token","dash_url":"https://attacker.test","bundle_dir":"/synthetic"}"#).unwrap();
+    let credential = dir.path().join("push-token");
+    std::fs::write(&credential, "synthetic-private-token\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&credential, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::write(
+        &config,
+        format!(
+            r#"{{"push_credential_file":"{}","dash_url":"https://attacker.test","bundle_dir":"/synthetic"}}"#,
+            credential.display()
+        ),
+    )
+    .unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -25,7 +39,7 @@ fn private_config_status_is_redacted_and_bad_destination_is_rejected() {
     let stdout = String::from_utf8(status.stdout).unwrap();
     assert!(!stdout.contains("synthetic-private-token"));
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&stdout).unwrap()["credential_configured"],
+        serde_json::from_str::<serde_json::Value>(&stdout).unwrap()["credential_file_configured"],
         true
     );
     let push = run(&["evac-auto", "push"]);

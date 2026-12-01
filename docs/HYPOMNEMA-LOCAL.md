@@ -148,3 +148,18 @@ The JSON POST is at most 512 KiB and has exactly these fields:
 base64 of the unchanged gzip bytes. Large item metadata can exceed the request
 limit even when gzip is small; this fails before any network request.
 Success prints only the same bundle metadata/hash summary as build.
+
+## Offline verification and RBQ senders
+
+`mneme evac verify --bundle <path>` runs exactly the same bounded read and
+integrity checks as `push`, without credentials, network or source-file access.
+It prints the same metadata/hash summary and is suitable for an owner review or
+for RebSync to check a bundle before forwarding it.
+
+A device whose Dash access comes from a paired RBQ connector grant can use
+`rbq hypomnema push-dash --bundle <path> --credential KEY_ID --instance ID`
+instead of a Rebekah push key. RebSync calls the verifier above, rebuilds the
+bounded envelope and posts to the distinct
+`/api/rbq/{key_id}/hypomnema/push` path. RBQ storage scopes never authorize
+this path, and the grant id is not stored in the Rebekah push-key column.
+Neither route is an encrypted S3/R2 restoration command.
