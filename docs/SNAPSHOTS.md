@@ -148,3 +148,65 @@ a valid schema, matching counts and a self-consistent digest. Treat a snapshot a
 you would the database it contains: keep it owner-only and encrypt it before it
 leaves the machine. `restore` does not authenticate provenance; bind the expected
 digest from a trusted source with `--sha256`.
+
+## Sealed snapshots (`mneme.sealed-snapshot.v1`)
+
+A plain snapshot holds private transcripts. To move one off the machine,
+seal it to an X25519 key whose private half stays with its owner:
+
+```sh
+mneme snapshot keygen --out ~/.config/mneme/identity    # prints public_key + fingerprint
+mneme --db /private/index.sqlite snapshot create --out /backup/mneme.sealed --seal-to PUBLIC_KEY
+mneme snapshot drill --from /backup/mneme.sealed --identity-file ~/.config/mneme/identity
+mneme --db /private/new.sqlite snapshot restore --from /backup/mneme.sealed --identity-file ~/.config/mneme/identity
+python3 scripts/verify-sealed-snapshot.py /backup/mneme.sealed --identity-file ~/.config/mneme/identity
+```
+
+### Creating and opening
+
+- **No plaintext copy is published.** `create --seal-to` writes the verified
+  plaintext snapshot only as an owner-only scratch file beside the target and
+  removes it whatever happens.
+- **The sealed file is owner-only (`0600`).**
+- **Opening never leaves partial plaintext.** `open` and `restore
+  --identity-file` refuse an identity file that others can read. They
+  decrypt to a new owner-only file, then require the plaintext to hash to the
+  sealed digest and pass `verify`. If any step fails, no plaintext is left.
+
+### Format
+
+| Part | Content |
+| --- | --- |
+| Header line | JSON: `schema`, `suite` (`X25519-HKDF-SHA256-AES256GCM-STREAM64K`), `recipient` (SHA-256 of the public key), `epk`, `nonce_prefix`, `chunk_size` (65536), and `snapshot`, the plaintext manifest (sha256, bytes, counts, generation, versions). |
+| Body | AES-256-GCM chunks of 64 KiB. Each nonce is `prefix(7) ‖ counter(u32 BE) ‖ last(1)`, and the AAD is SHA-256 of the header line. |
+
+- **Key derivation:** `HKDF-SHA256(ikm = X25519(ephemeral, recipient), salt =
+  epk ‖ recipient, info = "mneme.sealed-snapshot.v1")`. This is the same
+  family as Rebekah's `rebekah.sealed-history.v1`, so one key can serve both.
+- **Tamper evidence:** a changed header, reordered chunks, a truncated file
+  (even one cut at a chunk boundary), an extended file or a flipped bit all
+  fail authentication.
+- **Fingerprint only:** the header shows the recipient's fingerprint, not the
+  key.
+
+### Verified recovery
+
+- **`snapshot drill`** proves a backup can be restored:
+  1. Opens it into a private scratch directory.
+  2. Restores it as a new index through the normal owner path.
+  3. Counts sessions, messages and tool runs directly in the restored index
+     and compares them with the sealed manifest.
+  4. Runs `quick_check` and a real `history_list_sessions` query.
+  5. Removes everything. It prints a `mneme.recovery-drill.v1` report and
+     exits non-zero on any mismatch.
+- **`scripts/verify-sealed-snapshot.py`** is a second implementation that
+  shares no code with Mneme (Python `cryptography` plus `sqlite3`). It checks
+  authentication, the digest, `integrity_check`, `user_version` and the counts,
+  so a bug in Mneme's own sealer or verifier cannot hide a bad backup.
+  `tests/test_sealed_snapshot.py` runs it against Rust-sealed files in CI.
+
+### What a drill does not prove
+
+- That the index is complete or that its history is true.
+- That the identity file will still exist when you need it. Keep the identity
+  file somewhere other than the backups it opens.

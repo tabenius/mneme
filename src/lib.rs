@@ -7,6 +7,7 @@ pub mod evac_draft;
 pub mod instance;
 pub mod mcp;
 pub mod retain;
+pub mod sealed;
 pub mod semantic;
 pub mod store;
 
