@@ -158,6 +158,30 @@ enum SnapshotCommand {
     Create {
         #[arg(long)]
         out: PathBuf,
+        /// Seal it to this X25519 public key (base64url); no plaintext is published.
+        #[arg(long)]
+        seal_to: Option<String>,
+    },
+    /// Make an identity (private key) file for sealed snapshots and print its public key.
+    Keygen {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Decrypt a sealed snapshot to a new plaintext snapshot file, then verify it.
+    Open {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        identity_file: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Prove recovery: decrypt, restore into scratch, check counts and a query, clean up.
+    Drill {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        identity_file: PathBuf,
     },
     /// Check integrity, schema and digest of a snapshot file; read-only.
     Verify {
@@ -172,6 +196,9 @@ enum SnapshotCommand {
         from: PathBuf,
         #[arg(long)]
         sha256: Option<String>,
+        /// `from` is sealed: decrypt it with this identity first.
+        #[arg(long)]
+        identity_file: Option<PathBuf>,
     },
 }
 
@@ -318,12 +345,56 @@ async fn main() -> Result<()> {
         }
         Command::Snapshot { command } => {
             let value = match command {
-                SnapshotCommand::Create { out } => archive::create(&store, &out)?,
+                SnapshotCommand::Create { out, seal_to: None } => archive::create(&store, &out)?,
+                SnapshotCommand::Create {
+                    out,
+                    seal_to: Some(recipient),
+                } => {
+                    // The plaintext exists only as an owner-only scratch file
+                    // beside the target and is removed whatever happens.
+                    let scratch = out.with_extension("plain-partial");
+                    let result = archive::create(&store, &scratch).and_then(|manifest| {
+                        ragbaz_mneme::sealed::seal(&scratch, &manifest, &recipient, &out)
+                    });
+                    let _ = std::fs::remove_file(&scratch);
+                    if result.is_err() {
+                        let _ = std::fs::remove_file(&out);
+                    }
+                    result?
+                }
+                SnapshotCommand::Keygen { out } => ragbaz_mneme::sealed::keygen(&out)?,
+                SnapshotCommand::Open {
+                    from,
+                    identity_file,
+                    out,
+                } => ragbaz_mneme::sealed::open(&from, &identity_file, &out)?,
+                SnapshotCommand::Drill {
+                    from,
+                    identity_file,
+                } => ragbaz_mneme::sealed::drill(&from, &identity_file)?,
                 SnapshotCommand::Verify { path, sha256 } => {
                     archive::verify(&path, sha256.as_deref())?
                 }
-                SnapshotCommand::Restore { from, sha256 } => {
-                    archive::restore(&from, &store, sha256.as_deref())?
+                SnapshotCommand::Restore {
+                    from,
+                    sha256,
+                    identity_file: None,
+                } => archive::restore(&from, &store, sha256.as_deref())?,
+                SnapshotCommand::Restore {
+                    from,
+                    sha256,
+                    identity_file: Some(identity),
+                } => {
+                    // `--sha256` names the sealed file here; the plaintext is
+                    // checked against the digest sealed inside it.
+                    if let Some(expected) = sha256.as_deref() {
+                        let (actual, _) = archive::sha256_file(&from)?;
+                        anyhow::ensure!(actual == expected, "sealed file digest mismatch");
+                    }
+                    let scratch = tempfile::Builder::new().prefix("mneme-open-").tempdir()?;
+                    let plain = scratch.path().join("snapshot.sqlite");
+                    ragbaz_mneme::sealed::open(&from, &identity, &plain)?;
+                    archive::restore(&plain, &store, None)?
                 }
             };
             println!("{}", serde_json::to_string(&value)?);
